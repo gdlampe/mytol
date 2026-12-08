@@ -176,6 +176,7 @@ const rangeEntryId = (label: string, color: string) => `ranges\x00${label}\x00${
 
 /** Longest category list drawn per legend section (the rest collapse to "… N more"). */
 const LEGEND_MAX_ENTRIES = 100;
+type SupportStop = { c: string; v: number };
 /** Leaf-marker rules with more matches than this thin overlapping markers on screen (not in SVG). */
 const MARKER_THIN_ABOVE = 2000;
 /** Longest item list shown per section in the Legend panel. */
@@ -314,7 +315,7 @@ export default function Phylo() {
   const [editingColor, setEditingColor] = useState<EditingColorInfo | null>(
     null
   );
-  const [editingSupportSlot, setEditingSupportSlot] = useState<"low" | "mid" | "high" | null>(null);
+  const [editingSupportSlot, setEditingSupportSlot] = useState<number | null>(null);
   const [selectedPalette, setSelectedPalette] = useState(CATEGORICAL_PALETTES[0].name);
 
   // ------------ Track placement ------------
@@ -420,12 +421,12 @@ export default function Phylo() {
 
   // ------------ Support colouring ------------
 
-  const [supportC0, setSupportC0] = useState("#e31919");
-  const [supportC1, setSupportC1] = useState("#ffd424");
-  const [supportC2, setSupportC2] = useState("#000000");
-  const [supportV0, setSupportV0] = useState(0);
-  const [supportV1, setSupportV1] = useState(0.5);
-  const [supportV2, setSupportV2] = useState(1);
+  /** Colour stops of the support gradient (any number ≥ 2), value in display units (0–1 or %). */
+  const [supportStops, setSupportStops] = useState<SupportStop[]>([
+    { c: "#e31919", v: 0 }, { c: "#ffd424", v: 0.5 }, { c: "#000000", v: 1 },
+  ]);
+  /** Number of squares in the support legend. */
+  const [supportLegendSteps, setSupportLegendSteps] = useState(5);
   const [supportAsPercent, setSupportAsPercent] = useState<boolean>(false);
   // Labels with several values (IQ-TREE "SH-aLRT/aBayes/UFBoot"): which one colours
   // and labels branches (null = the last), user names for them, and label mode.
@@ -1409,11 +1410,22 @@ export default function Phylo() {
 
     if (optSupportColouring && treeHasSupport) {
       const fmt = (v: number) => (supportAsPercent ? v.toFixed(0) : String(+v.toFixed(2)));
+      // Stepped legend: evenly spaced values between the lowest and highest stop (e.g. 0, 25, 50, 75, 100).
+      const sid = "support";
+      const vals = supportStops.map(st => st.v);
+      const lo = Math.min(...vals), hi = Math.max(...vals);
+      const steps = Math.max(2, supportLegendSteps);
+      const entries: LegendEntry[] = Array.from({ length: steps }, (_, i) => {
+        const v = lo + ((hi - lo) * i) / (steps - 1);
+        const stopIdx = supportStops.findIndex(st => Math.abs(st.v - v) < 1e-9 * Math.max(1, Math.abs(hi - lo)));
+        return {
+          id: `${sid}\x00${i}`, label: fmt(v), color: supportColorAt(v), fillAlpha: 1,
+          edit: stopIdx >= 0 ? { type: "support" as const, slot: stopIdx } : undefined,
+        };
+      });
       sections.push({
-        id: "support", title: text("support", supportCount > 1 ? `Branch support (${supportNameList[supportIdx]})` : "Branch support"), kind: "gradient",
-        stops: [supportC0, supportC1, supportC2].map(color => ({ color, opacity: 1 })),
-        labels: [fmt(supportV0), fmt(supportV1), fmt(supportV2)],
-        edits: (["low", "mid", "high"] as const).map(slot => ({ type: "support" as const, slot })),
+        id: sid, title: text(sid, supportCount > 1 ? `Branch support (${supportNameList[supportIdx]})` : "Branch support"),
+        kind: "swatches", entries, more: 0,
       });
     }
 
@@ -1424,7 +1436,7 @@ export default function Phylo() {
     decor.symbolBy, decor.symbolShape, decor.symbolFilled, decor.pieFields, decor.markers, markerHits, colorKeyShapes,
     ranges, rangeDisplayMode, rangeOpacity,
     optSupportColouring, treeHasSupport, supportAsPercent,
-    supportC0, supportC1, supportC2, supportV0, supportV1, supportV2,
+    supportStops, supportLegendSteps,
     supportCount, supportNameList, supportIdx,
   ]);
 
@@ -1449,17 +1461,44 @@ export default function Phylo() {
 
   /** Colour for a support value (0–1); thresholds are in display units (% or 0–1). */
   function supportColor(val: number): string {
-    const u = supportAsPercent ? val * 100 : val;
-    let v = clamp(u, Math.min(supportV0, supportV2), Math.max(supportV0, supportV2));
-    if (v <= supportV1) {
-      const denom = supportV1 - supportV0;
-      const t = denom > 0 ? (v - supportV0) / denom : 0;
-      return lerpColor(supportC0, supportC1, t);
-    } else {
-      const denom = supportV2 - supportV1;
-      const t = denom > 0 ? (v - supportV1) / denom : 0;
-      return lerpColor(supportC1, supportC2, t);
+    return supportColorAt(supportAsPercent ? val * 100 : val);
+  }
+
+  /** Same, for a value already in display units (also used by the legend). Piecewise-linear through the stops. */
+  function supportColorAt(u: number): string {
+    const st = [...supportStops].sort((a, b) => a.v - b.v);
+    if (!st.length) return optBranchColor;
+    if (u <= st[0].v) return st[0].c;
+    for (let k = 1; k < st.length; k++) {
+      if (u <= st[k].v) {
+        const d = st[k].v - st[k - 1].v;
+        return lerpColor(st[k - 1].c, st[k].c, d > 0 ? (u - st[k - 1].v) / d : 0);
+      }
     }
+    return st[st.length - 1].c;
+  }
+
+  /** Resample the gradient to n stops evenly spaced between its lowest and highest value. */
+  function resizeSupportStops(n: number) {
+    n = Math.max(2, Math.min(12, Math.round(n) || 2));
+    setSupportStops((cur) => {
+      if (n === cur.length) return cur;
+      const vals = cur.map(x => x.v);
+      const lo = Math.min(...vals), hi = Math.max(...vals);
+      const sorted = [...cur].sort((a, b) => a.v - b.v);
+      const colAt = (u: number) => {
+        if (u <= sorted[0].v) return sorted[0].c;
+        for (let k = 1; k < sorted.length; k++) if (u <= sorted[k].v) {
+          const d = sorted[k].v - sorted[k - 1].v;
+          return lerpColor(sorted[k - 1].c, sorted[k].c, d > 0 ? (u - sorted[k - 1].v) / d : 0);
+        }
+        return sorted[sorted.length - 1].c;
+      };
+      return Array.from({ length: n }, (_, i) => {
+        const v = lo + ((hi - lo) * i) / (n - 1);
+        return { v: +v.toFixed(4), c: colAt(v) };
+      });
+    });
   }
 
   const getEffectiveTrackWidth = useCallback(() => {
@@ -2900,8 +2939,7 @@ export default function Phylo() {
     offset,
     ranges,
     hSpan,
-    supportC0, supportC1, supportC2,
-    supportV0, supportV1, supportV2,
+    supportStops,
     supportAsPercent,
     hoverNode,
     selectedNode,
@@ -4429,7 +4467,7 @@ export default function Phylo() {
       },
       support: {
         colouring: optSupportColouring, showLabels: optShowSupportLabels, asPercent: supportAsPercent,
-        c0: supportC0, c1: supportC1, c2: supportC2, v0: supportV0, v1: supportV1, v2: supportV2,
+        stops: supportStops, legendSteps: supportLegendSteps,
         index: supportIndex, names: supportNames, labelsAll: supportLabelsAll,
       },
       options: {
@@ -4544,12 +4582,11 @@ export default function Phylo() {
           if (sp.colouring !== undefined) setOptSupportColouring(sp.colouring);
           if (sp.showLabels !== undefined) setOptShowSupportLabels(sp.showLabels);
           if (sp.asPercent !== undefined) setSupportAsPercent(sp.asPercent);
-          if (sp.c0) setSupportC0(sp.c0);
-          if (sp.c1) setSupportC1(sp.c1);
-          if (sp.c2) setSupportC2(sp.c2);
-          if (sp.v0 !== undefined) setSupportV0(sp.v0);
-          if (sp.v1 !== undefined) setSupportV1(sp.v1);
-          if (sp.v2 !== undefined) setSupportV2(sp.v2);
+          if (Array.isArray(sp.stops) && sp.stops.length >= 2) setSupportStops(sp.stops.map((x: any) => ({ c: String(x.c), v: Number(x.v) })));
+          else if (sp.c0 && sp.c2) setSupportStops([
+            { c: sp.c0, v: sp.v0 ?? 0 }, ...(sp.c1 ? [{ c: sp.c1, v: sp.v1 ?? 0.5 }] : []), { c: sp.c2, v: sp.v2 ?? 1 },
+          ]);
+          if (typeof sp.legendSteps === "number") setSupportLegendSteps(sp.legendSteps);
           setSupportIndex(typeof sp.index === "number" ? sp.index : null);
           setSupportNames(typeof sp.names === "string" ? sp.names : "");
           setSupportLabelsAll(!!sp.labelsAll);
@@ -4773,7 +4810,7 @@ export default function Phylo() {
   const handlePercentToggle = (isChecked: boolean) => {
     setSupportAsPercent(isChecked);
     const factor = isChecked ? 100 : 1 / 100;
-    setSupportV0((v) => v * factor); setSupportV1((v) => v * factor); setSupportV2((v) => v * factor);
+    setSupportStops((cur) => cur.map(st => ({ ...st, v: +(st.v * factor).toFixed(6) })));
   };
 
   // Choosing a support value also switches the threshold units to its scale.
@@ -5614,9 +5651,7 @@ export default function Phylo() {
             <label style={{ fontSize: 12, fontWeight: "normal" }} onClick={(e) => e.stopPropagation()}>
               <input type="checkbox" checked={optSupportColouring} onChange={(e) => setOptSupportColouring(e.target.checked)} /> On
             </label>
-            <div style={{ width: 12, height: 8, borderRadius: 3, background: supportC0 }} />
-            <div style={{ width: 12, height: 8, borderRadius: 3, background: supportC1 }} />
-            <div style={{ width: 12, height: 8, borderRadius: 3, background: supportC2 }} />
+            {supportStops.map((st, k) => <div key={k} style={{ width: 12, height: 8, borderRadius: 3, background: st.c }} />)}
             <span>{sectionOpen.support ? "▲" : "▼"}</span>
           </div>
         </div>
@@ -5647,24 +5682,27 @@ export default function Phylo() {
                 </div>
               </div>
             )}
-            <div className="note" style={{ marginTop: 4 }}>Three-colour gradient: low → mid → high. Click a swatch to edit.</div>
-            <div style={{ display: "flex", gap: 8, alignItems: "flex-end", marginTop: 8, marginBottom: 4 }}>
-              {([["Low", supportC0, "low"], ["Mid", supportC1, "mid"], ["High", supportC2, "high"]] as const).map(([lbl, col, slot]) => (
-                <div key={slot} style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 3, flex: 1 }}>
-                  <div
-                    className="legend-swatch"
-                    style={{ width: "100%", height: 24, background: col, cursor: "pointer", borderRadius: 4 }}
-                    onClick={() => setEditingSupportSlot(slot)}
-                  />
-                  <span className="note">{lbl}</span>
-                </div>
-              ))}
+            <div className="style-row" style={{ marginTop: 6, alignItems: "center", gap: 4 }}>
+              <span className="note" style={{ flex: 1 }}># of colours</span>
+              <button onClick={() => resizeSupportStops((supportStops.length - 1))} style={{ width: 24 }}>−</button>
+              <input type="number" min={2} max={12} step={1} value={supportStops.length} onChange={(e) => resizeSupportStops(Number(e.target.value))} style={{ width: 48, textAlign: "center" }} />
+              <button onClick={() => resizeSupportStops((supportStops.length + 1))} style={{ width: 24 }}>+</button>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: "4px", marginTop: "8px" }}>
-              {([["Low", supportV0, setSupportV0], ["Mid", supportV1, setSupportV1], ["High", supportV2, setSupportV2]] as const).map(([label, val, setter]) => (
-                <div key={label}>
-                  <label className="note">{label}</label>
-                  <input type="number" step={supportAsPercent ? 1 : 0.01} value={val} onChange={(e) => (setter as any)(Number(e.target.value))} style={{ width: "100%" }} />
+            <div className="style-row" style={{ marginTop: 6, alignItems: "center", gap: 4 }}>
+              <span className="note" style={{ flex: 1 }}>Legend squares</span>
+              <button onClick={() => setSupportLegendSteps(Math.max(2, Math.min(12, Math.round((supportLegendSteps - 1)) || 2)))} style={{ width: 24 }}>−</button>
+              <input type="number" min={2} max={12} step={1} value={supportLegendSteps} onChange={(e) => setSupportLegendSteps(Math.max(2, Math.min(12, Math.round(Number(e.target.value)) || 2)))} style={{ width: 48, textAlign: "center" }} />
+              <button onClick={() => setSupportLegendSteps(Math.max(2, Math.min(12, Math.round((supportLegendSteps + 1)) || 2)))} style={{ width: 24 }}>+</button>
+            </div>
+            <div className="note" style={{ marginTop: 4 }}>Click a swatch to edit its colour; type a value to move its stop.</div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 8 }}>
+              {supportStops.map((st, k) => (
+                <div key={k} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <div className="legend-swatch" style={{ width: 36, height: 22, background: st.c, cursor: "pointer", borderRadius: 4, flexShrink: 0 }}
+                    onClick={() => setEditingSupportSlot(k)} />
+                  <input type="number" step={supportAsPercent ? 1 : 0.01} value={st.v}
+                    onChange={(e) => { const v = Number(e.target.value); setSupportStops((cur) => cur.map((x, i) => i === k ? { ...x, v } : x)); }}
+                    style={{ flex: 1, minWidth: 0 }} />
                 </div>
               ))}
             </div>
@@ -6424,12 +6462,12 @@ export default function Phylo() {
           <div className="modal-backdrop" onClick={() => setEditingSupportSlot(null)} />
           <div className="modal-content">
             <div className="modal-header">
-              <span>Support colour: {editingSupportSlot}</span>
+              <span>Support colour: stop {editingSupportSlot + 1}</span>
               <button onClick={() => setEditingSupportSlot(null)} style={{ border: "none", background: "transparent", cursor: "pointer", fontSize: 16 }}>×</button>
             </div>
             <ColorPickerPanel
-              color={editingSupportSlot === "low" ? supportC0 : editingSupportSlot === "mid" ? supportC1 : supportC2}
-              onChange={(c) => { if (editingSupportSlot === "low") setSupportC0(c); else if (editingSupportSlot === "mid") setSupportC1(c); else setSupportC2(c); }}
+              color={supportStops[editingSupportSlot]?.c ?? "#000000"}
+              onChange={(c) => setSupportStops((cur) => cur.map((x, i) => i === editingSupportSlot ? { ...x, c } : x))}
             />
           </div>
         </>

@@ -46,11 +46,29 @@ export function layoutRectangular(
     .fill(0)
     .map(() => ({ x: 0, y: 0 }));
 
+  // Internal nodes sit halfway between their first and last child (iTOL convention),
+  // not at the middle of their leaf span: on ladder-like backbones the latter pins the
+  // parent stem to one end of its arc. Iterative post-order (safe for 500k trees).
+  const yPos = new Float64Array(nodes.length);
+  {
+    const order: number[] = [];
+    const stk: number[] = [tree.root];
+    while (stk.length) {
+      const id = stk.pop()!;
+      order.push(id);
+      for (const ch of nodes[id].children) stk.push(ch);
+    }
+    for (let i = order.length - 1; i >= 0; i--) {
+      const nd = nodes[order[i]];
+      if (nd.isLeaf || nd.children.length === 0) yPos[nd.id] = nd.leafIndex;
+      else yPos[nd.id] = (yPos[nd.children[0]] + yPos[nd.children[nd.children.length - 1]]) / 2;
+    }
+  }
+
   for (const nd of nodes) {
     // Cladogram: back-calculated from right — leaves at maxX, internals as far right as topology allows
     const x = phylogram ? nd.cumLen : maxX - subtreeHeight[nd.id];
-    const y = nd.isLeaf ? nd.leafIndex : (nd.L + nd.R - 1) / 2;
-    coords[nd.id] = { x, y };
+    coords[nd.id] = { x, y: yPos[nd.id] };
   }
 
   const height = tree.leaves.length > 0 ? tree.leaves.length - 1 : 1;

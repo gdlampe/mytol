@@ -13,7 +13,7 @@ import type { ShapeKind } from "./rings/band";
 export type LegendEditTarget =
   | { type: "category"; trackKey: string; category: string }
   | { type: "ranges"; indices: number[] }
-  | { type: "support"; slot: "low" | "mid" | "high" };
+  | { type: "support"; slot: number };
 
 export type LegendEntry = {
   id: string;
